@@ -1,0 +1,22 @@
+local Movement = {
+	mode = "walk", -- walk / sprint / tac / crouch / slide / mantle
+	sprintAlpha = 0,
+	tacAlpha = 0,
+	slideAlpha = 0,
+	crouchAlpha = 0,
+	mantleAlpha = 0,
+	fovOffset = 0,
+	gunActive = false,
+	aiming = false,
+	_stopSprint = false,
+}
+
+function Movement.stopSprint()
+	Movement._stopSprint = true
+end
+
+function Movement.blocksFire(): boolean
+	return Movement.sprintAlpha > 0.35 or Movement.mantleAlpha > 0.2
+end
+
+return Movement
