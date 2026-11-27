@@ -1,976 +1,933 @@
-	--[[
-		MovementClient: moving on foot - first person, fast and heavy.
-		  Shift        sprint (the gun drops; aiming or firing ends the sprint)
-		  Shift again  TACTICAL SPRINT: faster, for a few seconds (the bar under the
-		               crosshair; it refills)
-		  C / Ctrl     crouch (toggle). While sprinting: SLIDE
-		      in a slide: Space = slide-jump (keeps your speed)   Shift = cancel into a
-		      sprint   C = stop in a crouch. Downhill slides keep going.
-		  Space at a ledge (up to ~7 studs high): MANTLE up onto it
-		  Gamepad: L3 sprint, B crouch / slide. Touch: on-screen buttons.
-		Camera: the FOV opens with speed, head bob, lean into strafes, landing dip,
-		slide tilt, speed lines.
-		Everyone else sees you lean into a sprint, crouch, slide and mantle: the state
-		goes through ServerScriptService.MovementServer and each machine poses the
-		other players (bottom of this script).
-		The gun reads ReplicatedStorage.Movement. Sounds: ReplicatedStorage.SoundFx.Movement
-		(Slide, SlideStart, Land, Mantle, TacSprint, Wind) if you add them, otherwise
-		Roblox's built-in ones. Tuning: the constants below.
-	]]
+-- Shift = sprint, Shift again = tac sprint, C/Ctrl = crouch (slide if sprinting)
+-- Space in slide = slide jump, Space at a ledge = mantle
 
-	local ContextActionService = game:GetService("ContextActionService")
-	-- timed cleanup (not the Debris service: it caps at 1000 items and deletes the oldest early)
-	local Debris = {AddItem = function(_, inst: Instance, life: number?)
-		task.delay(life or 10, function()
-			inst:Destroy()
-		end)
-	end}
-	local Players = game:GetService("Players")
-	local ReplicatedStorage = game:GetService("ReplicatedStorage")
-	local RunService = game:GetService("RunService")
-	local TweenService = game:GetService("TweenService")
-	local UserInputService = game:GetService("UserInputService")
-	local Workspace = game:GetService("Workspace")
+local CAS = game:GetService("ContextActionService")
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UIS = game:GetService("UserInputService")
+local CollectionService = game:GetService("CollectionService")
 
-	local Movement = require(ReplicatedStorage:WaitForChild("Movement"))
-	local remote = ReplicatedStorage:WaitForChild("MovementState")
-	local player = Players.LocalPlayer
+local cam = workspace.CurrentCamera
+local Movement = require(RS:WaitForChild("Movement"))
+local remote = RS:WaitForChild("MovementState")
+local player = Players.LocalPlayer
 
-	------------------------------------------------------------------------- tuning
-	local WALK_SPEED = 16
-	local SPRINT_SPEED = 25
-	local TAC_SPEED = 31
-	local CROUCH_SPEED = 8
-	local SPEED_UP, SLOW_DOWN = 45, 60 -- studs/s² toward the speed of the current mode
-	local TAC_TIME = 3.5 -- seconds of tactical sprint when full
-	local TAC_RECHARGE = 6 -- seconds to refill from empty
-	local SLIDE_MIN_SPEED = 18 -- need at least this much speed to slide
-	local SLIDE_BOOST = 13 -- added to your speed when the slide starts
-	local SLIDE_MAX_SPEED = 46
-	local SLIDE_FRICTION = 21 -- studs/s² on flat ground
-	local SLIDE_END_SPEED = 11
-	local SLIDE_MAX_TIME = 1.3 -- on flat ground (downhill slides keep going)
-	local SLIDE_COOLDOWN = 0.35
-	local SLIDE_STEER = 2.2
-	local CROUCH_DROP = 1.1 -- how much lower you are crouched (studs)
-	local SLIDE_DROP = 1.9
-	local MANTLE_MIN, MANTLE_MAX, MANTLE_REACH = 1.6, 7.5, 3.4
-	local BASE_FOV = 70
-	local FOV_SPRINT, FOV_TAC, FOV_SLIDE = 7, 13, 11
+-- tuning
+local WALK = 16
+local SPRINT = 25
+local TAC = 31
+local CROUCH = 8
+local ACCEL, DECEL = 45, 60
+local TAC_TIME = 3.5
+local TAC_REFILL = 6
+local SLIDE_MIN = 18
+local SLIDE_BOOST = 13
+local SLIDE_MAX = 46
+local SLIDE_FRICTION = 21
+local SLIDE_END = 11
+local SLIDE_TIME = 1.3
+local SLIDE_COOLDOWN = 0.35
+local SLIDE_STEER = 2.2
+local CROUCH_DROP = 1.1
+local SLIDE_DROP = 1.9
+local MANTLE_MIN, MANTLE_MAX, MANTLE_REACH = 1.6, 7.5, 3.4
+local BASE_FOV = 70
 
-	------------------------------------------------------------------------- helpers
-	local function approach(v: number, target: number, step: number): number
-		if v < target then
-			return math.min(v + step, target)
-		end
-		return math.max(v - step, target)
+-- helpers
+local function approach(v, target, step)
+	if v < target then
+		return math.min(v + step, target)
 	end
+	return math.max(v - step, target)
+end
 
-	local function ease(cur: number, target: number, rate: number, dt: number): number
-		return cur + (target - cur) * (1 - math.exp(-rate * dt))
+local function ease(cur, target, rate, dt)
+	return cur + (target - cur) * (1 - math.exp(-rate * dt))
+end
+
+local function spring(x, v, dt, k, d)
+	local steps = math.max(1, math.ceil(dt * 240))
+	local h = dt / steps
+	for _ = 1, steps do
+		v += (-k * x - 2 * d * math.sqrt(k) * v) * h
+		x += v * h
 	end
+	return x, v
+end
 
-	local function spring(x: number, v: number, dt: number, stiffness: number, damping: number): (number, number)
-		local steps = math.max(1, math.ceil(dt / (1 / 240)))
-		local h = dt / steps
-		for _ = 1, steps do
-			v += (-stiffness * x - 2 * damping * math.sqrt(stiffness) * v) * h
-			x += v * h
-		end
-		return x, v
+local function flat(v)
+	return Vector3.new(v.X, 0, v.Z)
+end
+
+local function flatLook()
+	local f = flat(cam.CFrame.LookVector)
+	if f.Magnitude > 0.001 then
+		return f.Unit
 	end
+	return Vector3.new(0, 0, -1)
+end
 
-	local function flat(v: Vector3): Vector3
-		return Vector3.new(v.X, 0, v.Z)
-	end
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.RespectCanCollide = true
 
-	local function flatLook(): Vector3
-		local f = flat(Workspace.CurrentCamera.CFrame.LookVector)
-		return if f.Magnitude > 1e-3 then f.Unit else Vector3.new(0, 0, -1)
-	end
-
-	local params = RaycastParams.new()
-	params.FilterType = Enum.RaycastFilterType.Exclude
-	params.RespectCanCollide = true
-	local function refreshParams()
-		local list = {Workspace.CurrentCamera}
-		for _, p in Players:GetPlayers() do
-			if p.Character then
-				table.insert(list, p.Character)
-			end
-		end
-		for _, n in {"VoxelProjectiles", "VoxelDebris_Local", "WeaponFX", "TankFX", "GunFlashes"} do
-			local f = Workspace:FindFirstChild(n)
-			if f then
-				table.insert(list, f)
-			end
-		end
-		params.FilterDescendantsInstances = list
-	end
-
-	------------------------------------------------------------------------- sounds
-	local FALLBACK = {
-		SlideStart = {id = "rbxasset://sounds/swordlunge.wav", volume = 0.35, pitch = 0.6},
-		Slide = {id = "rbxasset://sounds/action_falling.mp3", volume = 0.5, pitch = 0.55, looped = true},
-		Land = {id = "rbxasset://sounds/action_jump_land.mp3", volume = 0.8, pitch = 0.85},
-		Mantle = {id = "rbxasset://sounds/action_get_up.mp3", volume = 0.8, pitch = 1.1},
-		TacSprint = {id = "rbxasset://sounds/swordlunge.wav", volume = 0.22, pitch = 1.3},
-		Wind = {id = "rbxasset://sounds/action_falling.mp3", volume = 0.5, pitch = 1, looped = true},
-	}
-
-	local function makeSound(name: string, parent: Instance): Sound?
-		local fx = ReplicatedStorage:FindFirstChild("SoundFx")
-		local folder = fx and fx:FindFirstChild("Movement")
-		local custom = folder and folder:FindFirstChild(name)
-		local s: Sound
-		if custom and custom:IsA("Sound") then
-			s = custom:Clone()
-		else
-			local f = FALLBACK[name]
-			if not f then
-				return nil
-			end
-			s = Instance.new("Sound")
-			s.SoundId = f.id
-			s.Volume = f.volume
-			s.PlaybackSpeed = f.pitch
-			s.Looped = f.looped or false
-		end
-		s.Name = "Move" .. name
-		s:SetAttribute("BaseVolume", s.Volume)
-		s.Parent = parent
-		return s
-	end
-
-	local function oneShot(name: string, at: Instance?, volumeScale: number?)
-		if not at then
-			return
-		end
-		local s = makeSound(name, at)
-		if not s then
-			return
-		end
-		s.Looped = false
-		s.Volume *= volumeScale or 1
-		s.PlaybackSpeed *= 0.94 + math.random() * 0.12
-		s:Play()
-		Debris:AddItem(s, 6)
-	end
-
-	local function dustEmitter(parent: Instance): ParticleEmitter
-		local e = Instance.new("ParticleEmitter")
-		e.Name = "MoveDust"
-		e.Texture = "rbxasset://textures/particles/smoke_main.dds"
-		e.Color = ColorSequence.new(Color3.fromRGB(170, 160, 140))
-		e.LightInfluence = 1
-		e.Size = NumberSequence.new({NumberSequenceKeypoint.new(0, 0.6), NumberSequenceKeypoint.new(1, 3.2)})
-		e.Transparency = NumberSequence.new({NumberSequenceKeypoint.new(0, 0.55), NumberSequenceKeypoint.new(1, 1)})
-		e.Lifetime = NumberRange.new(0.5, 1.1)
-		e.Speed = NumberRange.new(2, 6)
-		e.SpreadAngle = Vector2.new(60, 60)
-		e.Drag = 3
-		e.Acceleration = Vector3.new(0, 3, 0)
-		e.Rotation = NumberRange.new(0, 360)
-		e.RotSpeed = NumberRange.new(-40, 40)
-		e.Rate = 45
-		e.Enabled = false
-		e.Parent = parent
-		return e
-	end
-
-	------------------------------------------------------------------------- HUD
-	-- The HUD lives in StarterGui.MovementHUD - edit it there:
-	--   Tip       the controls line shown after you first spawn (fades in to the
-	--             transparency you give it; attributes ShowDelay / ShowFor)
-	--   TacMeter  the tactical sprint meter (its Fill: normal colour, attributes
-	--             TacSprintColor / LowColor); hidden while the meter is full
-	--   SpeedLines  the streaks at speed are made in here by this script
-	-- (delete a piece and it's simply left out)
-	local gui = player:WaitForChild("PlayerGui"):WaitForChild("MovementHUD")
-	local meter = gui:FindFirstChild("TacMeter") or Instance.new("Frame")
-	local meterFill = meter:FindFirstChild("Fill") or Instance.new("Frame")
-	local METER_BG_T = meter.BackgroundTransparency
-	local FILL_T = meterFill.BackgroundTransparency
-	local FILL_COLOR = meterFill.BackgroundColor3
-	local TAC_COLOR = meterFill:GetAttribute("TacSprintColor") or Color3.fromRGB(255, 225, 120)
-	local LOW_COLOR = meterFill:GetAttribute("LowColor") or Color3.fromRGB(200, 120, 90)
-	meter.BackgroundTransparency, meterFill.BackgroundTransparency = 1, 1
-
-	-- speed lines streaking in from the screen edges
-	local LINE_COUNT = 30
-	local speedLines = {}
-	local lineRng = Random.new()
-	for i = 1, LINE_COUNT do
-		local l = Instance.new("Frame")
-		l.AnchorPoint = Vector2.new(0.5, 0.5)
-		l.BackgroundColor3 = Color3.new(1, 1, 1)
-		l.BorderSizePixel = 0
-		l.BackgroundTransparency = 1
-		l.Visible = false
-		l.Parent = gui:FindFirstChild("SpeedLines") or gui
-		Instance.new("UICorner", l).CornerRadius = UDim.new(1, 0)
-		speedLines[i] = {frame = l, angle = (i - 1) / LINE_COUNT * math.pi * 2 + lineRng:NextNumber(-0.08, 0.08)}
-	end
-
-	-- controls tip for a few seconds after you first spawn
-	local tip = gui:FindFirstChild("Tip") or Instance.new("TextLabel")
-	local TIP_T, TIP_STROKE_T = tip.TextTransparency, tip.TextStrokeTransparency
-	local TIP_DELAY = tonumber(tip:GetAttribute("ShowDelay")) or 1.5
-	local TIP_FOR = tonumber(tip:GetAttribute("ShowFor")) or 9
-	tip.TextTransparency, tip.TextStrokeTransparency = 1, 1
-	local tipShown = false
-
-	------------------------------------------------------------------------- state
-	local character: Model? = nil
-	local hum: Humanoid? = nil
-	local root: BasePart? = nil
-	local baseHip = 2
-	local hipNow = 2
-	local crouchDrop, slideDrop = 0, 0
-	local mode = "walk" -- walk / sprint / tac / crouch / slide / mantle
-	local wantSprint = false
-	local stillTime = 0
-	local tacLeft = TAC_TIME
-	local slide = nil -- {dir, speed, t, air, roll}
-	local lastSlideEnd = -math.huge
-	local mantle = nil -- {from, to, look, t, dur, speed}
-	local lastMantle = -math.huge
-	local airMomentum = 0
-	local fallSpeed = 0
-	local sentState = nil
-	local slideLoop: Sound? = nil
-	local windLoop: Sound? = nil
-	local myDust: ParticleEmitter? = nil
-	local dustAtt: Attachment? = nil
-
-	-- camera feel
-	local stride, bobAmt = 0, 0
-	local roll = 0
-	local dip, dipVel = 0, 0
-	local pitchKick, pitchVel = 0, 0
-	local fovNow, fovPunch = 0, 0
-	local aimSoft = 0
-	local linePower = 0
-
-	local function setMode(m: string)
-		if mode == m then
-			return
-		end
-		local old = mode
-		mode = m
-		Movement.mode = m
-		if old == "slide" and slideLoop then
-			slideLoop:Stop()
-		end
-		if m == "tac" then
-			oneShot("TacSprint", root)
-			fovPunch += 3
+local function updateRayParams()
+	local list = {cam}
+	for _, p in Players:GetPlayers() do
+		if p.Character then
+			table.insert(list, p.Character)
 		end
 	end
-
-	local function sendState()
-		local s = if mode == "walk" then "" else mode
-		if s ~= sentState then
-			sentState = s
-			remote:FireServer(s)
+	for _, name in {"VoxelProjectiles", "VoxelDebris_Local", "WeaponFX", "TankFX", "GunFlashes"} do
+		local f = workspace:FindFirstChild(name)
+		if f then
+			table.insert(list, f)
 		end
 	end
+	rayParams.FilterDescendantsInstances = list
+end
 
-	-- is there room above you to stand up straight?
-	local function roomToStand(): boolean
-		if not character or not root then
-			return true
-		end
-		local need = baseHip - hipNow
-		if need <= 0.05 then
-			return true
-		end
-		local head = character:FindFirstChild("Head")
-		if not head or not head:IsA("BasePart") then
-			return true
-		end
-		refreshParams()
-		return Workspace:Raycast(head.Position, Vector3.yAxis * (need + head.Size.Y / 2 + 0.15), params) == nil
+-- sounds
+local defaultSounds = {
+	SlideStart = {id = "rbxasset://sounds/swordlunge.wav", volume = 0.35, pitch = 0.6},
+	Slide = {id = "rbxasset://sounds/action_falling.mp3", volume = 0.5, pitch = 0.55, looped = true},
+	Land = {id = "rbxasset://sounds/action_jump_land.mp3", volume = 0.8, pitch = 0.85},
+	Mantle = {id = "rbxasset://sounds/action_get_up.mp3", volume = 0.8, pitch = 1.1},
+	TacSprint = {id = "rbxasset://sounds/swordlunge.wav", volume = 0.22, pitch = 1.3},
+	Wind = {id = "rbxasset://sounds/action_falling.mp3", volume = 0.5, pitch = 1, looped = true},
+}
+
+local function makeSound(name, parent)
+	local folder = RS:FindFirstChild("SoundFx") and RS.SoundFx:FindFirstChild("Movement")
+	local custom = folder and folder:FindFirstChild(name)
+	local s
+	if custom and custom:IsA("Sound") then
+		s = custom:Clone()
+	else
+		local d = defaultSounds[name]
+		if not d then return end
+		s = Instance.new("Sound")
+		s.SoundId = d.id
+		s.Volume = d.volume
+		s.PlaybackSpeed = d.pitch
+		s.Looped = d.looped or false
 	end
+	s.Name = "Move" .. name
+	s:SetAttribute("BaseVolume", s.Volume)
+	s.Parent = parent
+	return s
+end
 
-	local function grounded(): boolean
-		return hum ~= nil and hum.FloorMaterial ~= Enum.Material.Air
+local function playSound(name, parent, vol)
+	if not parent then return end
+	local s = makeSound(name, parent)
+	if not s then return end
+	s.Looped = false
+	s.Volume *= vol or 1
+	s.PlaybackSpeed *= 0.94 + math.random() * 0.12
+	s:Play()
+	task.delay(6, function()
+		s:Destroy()
+	end)
+end
+
+local function makeDust(parent)
+	local e = Instance.new("ParticleEmitter")
+	e.Name = "MoveDust"
+	e.Texture = "rbxasset://textures/particles/smoke_main.dds"
+	e.Color = ColorSequence.new(Color3.fromRGB(170, 160, 140))
+	e.LightInfluence = 1
+	e.Size = NumberSequence.new({NumberSequenceKeypoint.new(0, 0.6), NumberSequenceKeypoint.new(1, 3.2)})
+	e.Transparency = NumberSequence.new({NumberSequenceKeypoint.new(0, 0.55), NumberSequenceKeypoint.new(1, 1)})
+	e.Lifetime = NumberRange.new(0.5, 1.1)
+	e.Speed = NumberRange.new(2, 6)
+	e.SpreadAngle = Vector2.new(60, 60)
+	e.Drag = 3
+	e.Acceleration = Vector3.new(0, 3, 0)
+	e.Rotation = NumberRange.new(0, 360)
+	e.RotSpeed = NumberRange.new(-40, 40)
+	e.Rate = 45
+	e.Enabled = false
+	e.Parent = parent
+	return e
+end
+
+-- gui (StarterGui.MovementHUD)
+local gui = player:WaitForChild("PlayerGui"):WaitForChild("MovementHUD")
+local meter = gui:FindFirstChild("TacMeter") or Instance.new("Frame")
+local fill = meter:FindFirstChild("Fill") or Instance.new("Frame")
+local meterTrans = meter.BackgroundTransparency
+local fillTrans = fill.BackgroundTransparency
+local fillColor = fill.BackgroundColor3
+local tacColor = fill:GetAttribute("TacSprintColor") or Color3.fromRGB(255, 225, 120)
+local lowColor = fill:GetAttribute("LowColor") or Color3.fromRGB(200, 120, 90)
+meter.BackgroundTransparency, fill.BackgroundTransparency = 1, 1
+
+local LINES = 30
+local lines = {}
+local rng = Random.new()
+for i = 1, LINES do
+	local f = Instance.new("Frame")
+	f.AnchorPoint = Vector2.new(0.5, 0.5)
+	f.BackgroundColor3 = Color3.new(1, 1, 1)
+	f.BorderSizePixel = 0
+	f.BackgroundTransparency = 1
+	f.Visible = false
+	f.Parent = gui:FindFirstChild("SpeedLines") or gui
+	Instance.new("UICorner", f).CornerRadius = UDim.new(1, 0)
+	lines[i] = {frame = f, angle = (i - 1) / LINES * math.pi * 2 + rng:NextNumber(-0.08, 0.08)}
+end
+
+local tip = gui:FindFirstChild("Tip") or Instance.new("TextLabel")
+local tipTrans, tipStroke = tip.TextTransparency, tip.TextStrokeTransparency
+local tipDelay = tonumber(tip:GetAttribute("ShowDelay")) or 1.5
+local tipTime = tonumber(tip:GetAttribute("ShowFor")) or 9
+tip.TextTransparency, tip.TextStrokeTransparency = 1, 1
+local tipShown = false
+
+-- state
+local char, hum, root
+local baseHip, hip = 2, 2
+local crouchDrop, slideDrop = 0, 0
+local mode = "walk" -- walk, sprint, tac, crouch, slide, mantle
+local wantSprint = false
+local stillTime = 0
+local tacLeft = TAC_TIME
+local slide, mantle
+local lastSlide = -math.huge
+local lastMantle = -math.huge
+local airSpeed = 0
+local fallV = 0
+local lastSent
+local slideSound, windSound, dust, dustAtt
+
+-- camera feel
+local stride, bob = 0, 0
+local roll = 0
+local dip, dipVel = 0, 0
+local pitch, pitchVel = 0, 0
+local fov, fovPunch = 0, 0
+local aimAmt = 0
+local linePower = 0
+
+local function setMode(m)
+	if mode == m then return end
+	local old = mode
+	mode = m
+	Movement.mode = m
+	if old == "slide" and slideSound then
+		slideSound:Stop()
 	end
-
-	------------------------------------------------------------------------- slide
-	local function endSlide(stand: boolean)
-		if mode ~= "slide" then
-			return
-		end
-		slide = nil
-		lastSlideEnd = os.clock()
-		if stand and roomToStand() then
-			setMode(if wantSprint then "sprint" else "walk")
-		else
-			setMode("crouch")
-		end
-	end
-
-	local function startSlide()
-		local v = flat(root.AssemblyLinearVelocity)
-		local dir = if v.Magnitude > 2 then v.Unit else flatLook()
-		local right = flat(Workspace.CurrentCamera.CFrame.RightVector)
-		slide = {
-			dir = dir,
-			speed = math.min(SLIDE_MAX_SPEED, v.Magnitude + SLIDE_BOOST),
-			t = 0,
-			air = 0,
-			-- the camera tilts away from the way you slide across it
-			roll = if right.Magnitude > 0 and dir:Dot(right.Unit) > 0.35 then -1 else 1,
-		}
-		setMode("slide")
-		oneShot("SlideStart", root)
-		if slideLoop then
-			slideLoop.Volume = 0
-			slideLoop:Play()
-		end
-		fovPunch += 4
-		dipVel -= 5
-	end
-
-	local function updateSlide(dt: number, onGround: boolean, input: Vector3)
-		local s = slide
-		s.t += dt
-		-- steer a little toward the keys / stick
-		if input.Magnitude > 0.1 and input.Unit:Dot(s.dir) > -0.2 then
-			s.dir = s.dir:Lerp(input.Unit, math.min(1, SLIDE_STEER * dt)).Unit
-		end
-		-- slopes: downhill keeps it going, uphill kills it
-		local n = Vector3.yAxis
-		local hit = Workspace:Raycast(root.Position, Vector3.new(0, -(hipNow + root.Size.Y / 2 + 1.5), 0), params)
-		if hit then
-			n = hit.Normal
-		end
-		local along = s.dir - n * s.dir:Dot(n)
-		local slopeAcc = 0
-		if along.Magnitude > 1e-3 then
-			local g = Vector3.new(0, -Workspace.Gravity, 0)
-			slopeAcc = (g - n * g:Dot(n)):Dot(along.Unit)
-		end
-		local friction = if s.t < 0.18 then SLIDE_FRICTION * 0.3 else SLIDE_FRICTION -- the first burst carries
-		s.speed = math.min(s.speed + (slopeAcc * 0.6 - friction) * dt, SLIDE_MAX_SPEED + 8)
-
-		-- ran into something: stop
-		local real = flat(root.AssemblyLinearVelocity).Magnitude
-		if s.t > 0.2 and real < s.speed * 0.35 then
-			endSlide(true)
-			return
-		end
-		-- slid off an edge: fly on with the speed
-		if not onGround then
-			s.air += dt
-			if s.air > 0.25 then
-				airMomentum = s.speed
-				endSlide(true)
-				return
-			end
-		else
-			s.air = 0
-		end
-		if s.speed <= SLIDE_END_SPEED or (s.t > SLIDE_MAX_TIME and slopeAcc < 8) or s.t > 4 then
-			endSlide(true)
-			return
-		end
-		hum:Move(s.dir, false)
-		hum.WalkSpeed = s.speed
-	end
-
-	local function slideJump()
-		local s = slide
-		if not s then
-			return
-		end
-		airMomentum = math.min(s.speed * 1.05, SLIDE_MAX_SPEED)
-		endSlide(true)
-		-- stand straight back up so the jump has its full height
-		hipNow = baseHip
-		hum.HipHeight = baseHip
+	if m == "tac" then
+		playSound("TacSprint", root)
 		fovPunch += 3
 	end
+end
 
-	------------------------------------------------------------------------- mantle
-	local function tryMantle(): boolean
-		if not root or not hum or mode == "slide" or mode == "mantle" or os.clock() - lastMantle < 0.4 then
-			return false
-		end
-		local st = hum:GetState()
-		if st == Enum.HumanoidStateType.Swimming or st == Enum.HumanoidStateType.Climbing then
-			return false
-		end
-		refreshParams()
-		local look = flatLook()
-		local rootH = hipNow + root.Size.Y / 2
-		local feet = root.Position - Vector3.yAxis * rootH
-		-- a wall in front of you
-		local wall
-		for _, h in {0.9, 2.2, 3.6, 5} do
-			local r = Workspace:Raycast(feet + Vector3.yAxis * h, look * MANTLE_REACH, params)
-			if r and math.abs(r.Normal.Y) < 0.5 then
-				wall = r
-				break
-			end
-		end
-		if not wall then
-			return false
-		end
-		-- its top, within reach
-		local probe = Vector3.new(wall.Position.X, feet.Y, wall.Position.Z) + look * 1.0
-		local fromY = MANTLE_MAX + 0.5
-		local top = Workspace:Raycast(probe + Vector3.yAxis * fromY, Vector3.yAxis * -(fromY - MANTLE_MIN + 0.2), params)
-		if not top or top.Normal.Y < 0.7 then
-			return false
-		end
-		local height = top.Position.Y - feet.Y
-		if height < MANTLE_MIN or height > MANTLE_MAX then
-			return false
-		end
-		-- nothing taller in the way at the top, and room to stand up there
-		local dist = flat(wall.Position - feet).Magnitude
-		if Workspace:Raycast(Vector3.new(feet.X, top.Position.Y + 0.4, feet.Z), look * (dist + 1.2), params) then
-			return false
-		end
-		if Workspace:Raycast(top.Position + Vector3.yAxis * 0.1, Vector3.yAxis * (baseHip + root.Size.Y + 1.8), params) then
-			return false
-		end
-		mantle = {
-			from = root.Position,
-			to = top.Position + Vector3.yAxis * (baseHip + root.Size.Y / 2 + 0.05) + look * 0.8,
-			look = look,
-			t = 0,
-			dur = 0.24 + 0.045 * height,
-			speed = flat(root.AssemblyLinearVelocity).Magnitude,
-		}
-		slide = nil
-		setMode("mantle")
-		hum:ChangeState(Enum.HumanoidStateType.Physics)
-		oneShot("Mantle", root)
-		dipVel -= 3
-		pitchVel -= math.rad(12)
-		return true
+local function sendState()
+	local s = mode == "walk" and "" or mode
+	if s ~= lastSent then
+		lastSent = s
+		remote:FireServer(s)
+	end
+end
+
+local function canStand()
+	if not char or not root then return true end
+	local need = baseHip - hip
+	if need <= 0.05 then return true end
+	local head = char:FindFirstChild("Head")
+	if not head then return true end
+	updateRayParams()
+	return workspace:Raycast(head.Position, Vector3.yAxis * (need + head.Size.Y / 2 + 0.15), rayParams) == nil
+end
+
+local function onGround()
+	return hum and hum.FloorMaterial ~= Enum.Material.Air
+end
+
+-- slide
+local function endSlide(stand)
+	if mode ~= "slide" then return end
+	slide = nil
+	lastSlide = os.clock()
+	if stand and canStand() then
+		setMode(wantSprint and "sprint" or "walk")
+	else
+		setMode("crouch")
+	end
+end
+
+local function startSlide()
+	local vel = flat(root.AssemblyLinearVelocity)
+	local dir = vel.Magnitude > 2 and vel.Unit or flatLook()
+	local right = flat(cam.CFrame.RightVector)
+	slide = {
+		dir = dir,
+		speed = math.min(SLIDE_MAX, vel.Magnitude + SLIDE_BOOST),
+		t = 0,
+		air = 0,
+		roll = (right.Magnitude > 0 and dir:Dot(right.Unit) > 0.35) and -1 or 1,
+	}
+	setMode("slide")
+	playSound("SlideStart", root)
+	if slideSound then
+		slideSound.Volume = 0
+		slideSound:Play()
+	end
+	fovPunch += 4
+	dipVel -= 5
+end
+
+local function updateSlide(dt, grounded, input)
+	local s = slide
+	s.t += dt
+
+	if input.Magnitude > 0.1 and input.Unit:Dot(s.dir) > -0.2 then
+		s.dir = s.dir:Lerp(input.Unit, math.min(1, SLIDE_STEER * dt)).Unit
 	end
 
-	local function updateMantle(dt: number)
-		local m = mantle
-		m.t += dt / m.dur
-		local t = math.min(m.t, 1)
-		local up = 1 - (1 - math.min(t / 0.65, 1)) ^ 2 -- pull up first...
-		local f = math.clamp((t - 0.3) / 0.7, 0, 1)
-		f = f * f * (3 - 2 * f) -- ...then over the top
-		local horiz = flat(m.to - m.from)
-		local pos = Vector3.new(m.from.X, m.from.Y + (m.to.Y - m.from.Y) * up, m.from.Z) + horiz * f
-		local prev = root.Position
-		root.CFrame = CFrame.lookAt(pos, pos + m.look)
-		root.AssemblyLinearVelocity = (pos - prev) / math.max(dt, 1 / 240)
-		root.AssemblyAngularVelocity = Vector3.zero
-		if m.t >= 1 then
-			mantle = nil
-			lastMantle = os.clock()
-			hum.Jump = false
-			hum:ChangeState(Enum.HumanoidStateType.Running)
-			root.AssemblyLinearVelocity = m.look * math.clamp(m.speed, 6, 20)
-			setMode(if wantSprint then "sprint" else "walk")
-		end
+	-- slope
+	local normal = Vector3.yAxis
+	local hit = workspace:Raycast(root.Position, Vector3.new(0, -(hip + root.Size.Y / 2 + 1.5), 0), rayParams)
+	if hit then
+		normal = hit.Normal
+	end
+	local along = s.dir - normal * s.dir:Dot(normal)
+	local slope = 0
+	if along.Magnitude > 0.001 then
+		local g = Vector3.new(0, -workspace.Gravity, 0)
+		slope = (g - normal * g:Dot(normal)):Dot(along.Unit)
+	end
+	local friction = s.t < 0.18 and SLIDE_FRICTION * 0.3 or SLIDE_FRICTION
+	s.speed = math.min(s.speed + (slope * 0.6 - friction) * dt, SLIDE_MAX + 8)
+
+	-- hit a wall
+	local realSpeed = flat(root.AssemblyLinearVelocity).Magnitude
+	if s.t > 0.2 and realSpeed < s.speed * 0.35 then
+		endSlide(true)
+		return
 	end
 
-	------------------------------------------------------------------------- character
-	local function onLand()
-		local speed = -fallSpeed
-		fallSpeed = 0
-		if speed < 20 then
+	-- slid off an edge
+	if not grounded then
+		s.air += dt
+		if s.air > 0.25 then
+			airSpeed = s.speed
+			endSlide(true)
 			return
 		end
-		local k = math.clamp((speed - 20) / 80, 0, 1)
-		dipVel -= 4 + 16 * k
-		pitchVel -= math.rad(8 + 40 * k)
-		oneShot("Land", root, 0.35 + 0.9 * k)
-		if k > 0.4 and myDust then
-			myDust:Emit(math.floor(10 + 20 * k))
-		end
+	else
+		s.air = 0
 	end
 
-	local function onCharacter(c: Model)
-		character = c
-		local h = c:WaitForChild("Humanoid") :: Humanoid
-		local r = c:WaitForChild("HumanoidRootPart") :: BasePart
-		hum, root = h, r
-		baseHip = h.HipHeight
-		hipNow = baseHip
-		local r15 = h.RigType == Enum.HumanoidRigType.R15
-		crouchDrop = if r15 then math.min(CROUCH_DROP, baseHip * 0.6) else 0
-		slideDrop = if r15 then math.min(SLIDE_DROP, baseHip * 0.88) else 0
-		mode = "walk"
-		Movement.mode = "walk"
-		wantSprint, slide, mantle, airMomentum, tacLeft, fallSpeed = false, nil, nil, 0, TAC_TIME, 0
-		sentState = nil
-		slideLoop = makeSound("Slide", r)
-		windLoop = makeSound("Wind", r)
-		if windLoop then
-			windLoop.Volume = 0
+	if s.speed <= SLIDE_END or (s.t > SLIDE_TIME and slope < 8) or s.t > 4 then
+		endSlide(true)
+		return
+	end
+	hum:Move(s.dir, false)
+	hum.WalkSpeed = s.speed
+end
+
+local function slideJump()
+	if not slide then return end
+	airSpeed = math.min(slide.speed * 1.05, SLIDE_MAX)
+	endSlide(true)
+	hip = baseHip
+	hum.HipHeight = baseHip
+	fovPunch += 3
+end
+
+-- mantle
+local function tryMantle()
+	if not root or not hum or mode == "slide" or mode == "mantle" or os.clock() - lastMantle < 0.4 then
+		return false
+	end
+	local st = hum:GetState()
+	if st == Enum.HumanoidStateType.Swimming or st == Enum.HumanoidStateType.Climbing then
+		return false
+	end
+	updateRayParams()
+	local look = flatLook()
+	local feet = root.Position - Vector3.yAxis * (hip + root.Size.Y / 2)
+
+	-- wall in front
+	local wall
+	for _, h in {0.9, 2.2, 3.6, 5} do
+		local r = workspace:Raycast(feet + Vector3.yAxis * h, look * MANTLE_REACH, rayParams)
+		if r and math.abs(r.Normal.Y) < 0.5 then
+			wall = r
+			break
 		end
-		dustAtt = Instance.new("Attachment")
-		dustAtt.Name = "MoveDustAtt"
-		dustAtt.Parent = r
-		myDust = dustEmitter(dustAtt)
-		h.StateChanged:Connect(function(_, new)
-			if new == Enum.HumanoidStateType.Landed then
-				onLand()
-			elseif new == Enum.HumanoidStateType.Jumping then
-				dipVel -= 1.5
-				pitchVel -= math.rad(3)
-			end
+	end
+	if not wall then return false end
+
+	-- top of the wall
+	local probe = Vector3.new(wall.Position.X, feet.Y, wall.Position.Z) + look
+	local startY = MANTLE_MAX + 0.5
+	local top = workspace:Raycast(probe + Vector3.yAxis * startY, Vector3.yAxis * -(startY - MANTLE_MIN + 0.2), rayParams)
+	if not top or top.Normal.Y < 0.7 then return false end
+
+	local height = top.Position.Y - feet.Y
+	if height < MANTLE_MIN or height > MANTLE_MAX then return false end
+
+	-- room to climb and stand
+	local dist = flat(wall.Position - feet).Magnitude
+	if workspace:Raycast(Vector3.new(feet.X, top.Position.Y + 0.4, feet.Z), look * (dist + 1.2), rayParams) then
+		return false
+	end
+	if workspace:Raycast(top.Position + Vector3.yAxis * 0.1, Vector3.yAxis * (baseHip + root.Size.Y + 1.8), rayParams) then
+		return false
+	end
+
+	mantle = {
+		from = root.Position,
+		to = top.Position + Vector3.yAxis * (baseHip + root.Size.Y / 2 + 0.05) + look * 0.8,
+		look = look,
+		t = 0,
+		dur = 0.24 + 0.045 * height,
+		speed = flat(root.AssemblyLinearVelocity).Magnitude,
+	}
+	slide = nil
+	setMode("mantle")
+	hum:ChangeState(Enum.HumanoidStateType.Physics)
+	playSound("Mantle", root)
+	dipVel -= 3
+	pitchVel -= math.rad(12)
+	return true
+end
+
+local function updateMantle(dt)
+	local m = mantle
+	m.t += dt / m.dur
+	local t = math.min(m.t, 1)
+	local up = 1 - (1 - math.min(t / 0.65, 1)) ^ 2
+	local f = math.clamp((t - 0.3) / 0.7, 0, 1)
+	f = f * f * (3 - 2 * f)
+	local horiz = flat(m.to - m.from)
+	local pos = Vector3.new(m.from.X, m.from.Y + (m.to.Y - m.from.Y) * up, m.from.Z) + horiz * f
+	local prev = root.Position
+	root.CFrame = CFrame.lookAt(pos, pos + m.look)
+	root.AssemblyLinearVelocity = (pos - prev) / math.max(dt, 1 / 240)
+	root.AssemblyAngularVelocity = Vector3.zero
+	if m.t >= 1 then
+		mantle = nil
+		lastMantle = os.clock()
+		hum.Jump = false
+		hum:ChangeState(Enum.HumanoidStateType.Running)
+		root.AssemblyLinearVelocity = m.look * math.clamp(m.speed, 6, 20)
+		setMode(wantSprint and "sprint" or "walk")
+	end
+end
+
+-- character
+local function onLand()
+	local speed = -fallV
+	fallV = 0
+	if speed < 20 then return end
+	local k = math.clamp((speed - 20) / 80, 0, 1)
+	dipVel -= 4 + 16 * k
+	pitchVel -= math.rad(8 + 40 * k)
+	playSound("Land", root, 0.35 + 0.9 * k)
+	if k > 0.4 and dust then
+		dust:Emit(math.floor(10 + 20 * k))
+	end
+end
+
+local function onCharacter(c)
+	char = c
+	hum = c:WaitForChild("Humanoid")
+	root = c:WaitForChild("HumanoidRootPart")
+	baseHip = hum.HipHeight
+	hip = baseHip
+	local r15 = hum.RigType == Enum.HumanoidRigType.R15
+	crouchDrop = r15 and math.min(CROUCH_DROP, baseHip * 0.6) or 0
+	slideDrop = r15 and math.min(SLIDE_DROP, baseHip * 0.88) or 0
+	mode = "walk"
+	Movement.mode = "walk"
+	wantSprint, slide, mantle, airSpeed, tacLeft, fallV = false, nil, nil, 0, TAC_TIME, 0
+	lastSent = nil
+
+	slideSound = makeSound("Slide", root)
+	windSound = makeSound("Wind", root)
+	if windSound then
+		windSound.Volume = 0
+	end
+	dustAtt = Instance.new("Attachment")
+	dustAtt.Name = "MoveDustAtt"
+	dustAtt.Parent = root
+	dust = makeDust(dustAtt)
+
+	hum.StateChanged:Connect(function(_, new)
+		if new == Enum.HumanoidStateType.Landed then
+			onLand()
+		elseif new == Enum.HumanoidStateType.Jumping then
+			dipVel -= 1.5
+			pitchVel -= math.rad(3)
+		end
+	end)
+
+	if not tipShown then
+		tipShown = true
+		task.delay(tipDelay, function()
+			TweenService:Create(tip, TweenInfo.new(0.6), {TextTransparency = tipTrans, TextStrokeTransparency = tipStroke}):Play()
+			task.wait(tipTime)
+			TweenService:Create(tip, TweenInfo.new(1.2), {TextTransparency = 1, TextStrokeTransparency = 1}):Play()
 		end)
-		if not tipShown then
-			tipShown = true
-			task.delay(TIP_DELAY, function()
-				TweenService:Create(tip, TweenInfo.new(0.6), {TextTransparency = TIP_T, TextStrokeTransparency = TIP_STROKE_T}):Play()
-				task.wait(TIP_FOR)
-				TweenService:Create(tip, TweenInfo.new(1.2), {TextTransparency = 1, TextStrokeTransparency = 1}):Play()
-			end)
-		end
 	end
-	if player.Character then
-		task.spawn(onCharacter, player.Character)
-	end
-	player.CharacterAdded:Connect(onCharacter)
+end
 
-	------------------------------------------------------------------------- input
-	local function canAct(): boolean
-		return hum ~= nil and root ~= nil and hum.Health > 0 and hum.SeatPart == nil
-	end
+if player.Character then
+	task.spawn(onCharacter, player.Character)
+end
+player.CharacterAdded:Connect(onCharacter)
 
-	local function onSprint(_, inputState: Enum.UserInputState)
-		if inputState ~= Enum.UserInputState.Begin or not canAct() then
-			return Enum.ContextActionResult.Pass
+-- input
+local function canAct()
+	return hum and root and hum.Health > 0 and hum.SeatPart == nil
+end
+
+local function sprintInput(_, input)
+	if input ~= Enum.UserInputState.Begin or not canAct() then
+		return Enum.ContextActionResult.Pass
+	end
+	if mode == "sprint" then
+		if tacLeft >= 1 then
+			setMode("tac")
 		end
-		if mode == "sprint" then
-			if tacLeft >= 1 then
-				setMode("tac")
-			end
-		elseif mode == "slide" then
+	elseif mode == "slide" then
+		wantSprint = true
+		endSlide(true)
+	elseif mode == "crouch" then
+		if canStand() then
 			wantSprint = true
-			endSlide(true) -- slide cancel
-		elseif mode == "crouch" then
-			if roomToStand() then
-				wantSprint = true
-				setMode("walk")
-			end
-		elseif mode == "walk" then
-			wantSprint = true -- starts as soon as you're moving forward
-		end
-		return Enum.ContextActionResult.Sink
-	end
-
-	local function onCrouch(_, inputState: Enum.UserInputState)
-		if inputState ~= Enum.UserInputState.Begin or not canAct() then
-			return Enum.ContextActionResult.Pass
-		end
-		local speed = flat(root.AssemblyLinearVelocity).Magnitude
-		if (mode == "sprint" or mode == "tac" or mode == "walk") and grounded() and speed >= SLIDE_MIN_SPEED
-			and os.clock() - lastSlideEnd > SLIDE_COOLDOWN then
-			startSlide()
-		elseif mode == "slide" then
-			wantSprint = false
-			endSlide(false)
-		elseif mode == "crouch" then
-			if roomToStand() then
-				setMode("walk")
-			end
-		elseif mode ~= "mantle" then
-			wantSprint = false
-			setMode("crouch")
-		end
-		return Enum.ContextActionResult.Sink
-	end
-
-	ContextActionService:BindAction("MoveSprint", onSprint, true, Enum.KeyCode.LeftShift, Enum.KeyCode.ButtonL3)
-	ContextActionService:BindAction("MoveCrouch", onCrouch, true, Enum.KeyCode.C, Enum.KeyCode.LeftControl, Enum.KeyCode.ButtonB)
-	ContextActionService:SetTitle("MoveSprint", "Sprint")
-	ContextActionService:SetTitle("MoveCrouch", "Slide")
-	ContextActionService:SetPosition("MoveSprint", UDim2.new(1, -230, 1, -95))
-	ContextActionService:SetPosition("MoveCrouch", UDim2.new(1, -165, 1, -170))
-
-	UserInputService.JumpRequest:Connect(function()
-		if not canAct() or mode == "mantle" then
-			return
-		end
-		if tryMantle() then
-			return
-		end
-		if mode == "slide" then
-			slideJump()
-		elseif mode == "crouch" and roomToStand() then
 			setMode("walk")
 		end
-	end)
+	elseif mode == "walk" then
+		wantSprint = true
+	end
+	return Enum.ContextActionResult.Sink
+end
 
-	------------------------------------------------------------------------- movement (before every physics step)
-	RunService.PreSimulation:Connect(function(dt)
-		local h, r = hum, root
-		local alive = h ~= nil and r ~= nil and r.Parent ~= nil and h.Health > 0
-		if not alive or h.SeatPart then
-			-- dead or in a vehicle: plain walking again
-			if mode ~= "walk" then
-				slide, mantle = nil, nil
-				setMode("walk")
-			end
+local function crouchInput(_, input)
+	if input ~= Enum.UserInputState.Begin or not canAct() then
+		return Enum.ContextActionResult.Pass
+	end
+	local speed = flat(root.AssemblyLinearVelocity).Magnitude
+	local canSlide = (mode == "sprint" or mode == "tac" or mode == "walk") and onGround()
+		and speed >= SLIDE_MIN and os.clock() - lastSlide > SLIDE_COOLDOWN
+	if canSlide then
+		startSlide()
+	elseif mode == "slide" then
+		wantSprint = false
+		endSlide(false)
+	elseif mode == "crouch" then
+		if canStand() then
+			setMode("walk")
+		end
+	elseif mode ~= "mantle" then
+		wantSprint = false
+		setMode("crouch")
+	end
+	return Enum.ContextActionResult.Sink
+end
+
+CAS:BindAction("MoveSprint", sprintInput, true, Enum.KeyCode.LeftShift, Enum.KeyCode.ButtonL3)
+CAS:BindAction("MoveCrouch", crouchInput, true, Enum.KeyCode.C, Enum.KeyCode.LeftControl, Enum.KeyCode.ButtonB)
+CAS:SetTitle("MoveSprint", "Sprint")
+CAS:SetTitle("MoveCrouch", "Slide")
+CAS:SetPosition("MoveSprint", UDim2.new(1, -230, 1, -95))
+CAS:SetPosition("MoveCrouch", UDim2.new(1, -165, 1, -170))
+
+UIS.JumpRequest:Connect(function()
+	if not canAct() or mode == "mantle" then return end
+	if tryMantle() then return end
+	if mode == "slide" then
+		slideJump()
+	elseif mode == "crouch" and canStand() then
+		setMode("walk")
+	end
+end)
+
+-- movement
+RunService.PreSimulation:Connect(function(dt)
+	local alive = hum and root and root.Parent and hum.Health > 0
+
+	if not alive or hum.SeatPart then
+		if mode ~= "walk" then
+			slide, mantle = nil, nil
+			setMode("walk")
+		end
+		wantSprint = false
+		if alive then
+			hum.WalkSpeed = WALK
+			hip = baseHip
+			hum.HipHeight = baseHip
+		end
+		if dust then
+			dust.Enabled = false
+		end
+	else
+		local state = hum:GetState()
+		local grounded = hum.FloorMaterial ~= Enum.Material.Air
+		local input = flat(hum.MoveDirection)
+		local look = flatLook()
+		local fwd = input.Magnitude > 0.1 and input.Unit:Dot(look) or 0
+		local vel = root.AssemblyLinearVelocity
+
+		if not grounded and mode ~= "mantle" then
+			fallV = math.min(fallV, vel.Y)
+		end
+
+		-- gun is firing or aiming
+		if Movement._stopSprint or Movement.aiming then
+			Movement._stopSprint = false
 			wantSprint = false
-			if alive then
-				h.WalkSpeed = WALK_SPEED
-				hipNow = baseHip
-				h.HipHeight = baseHip
-			end
-			if myDust then
-				myDust.Enabled = false
-			end
-		else
-			local state = h:GetState()
-			local onGround = h.FloorMaterial ~= Enum.Material.Air
-			local input = flat(h.MoveDirection)
-			local look = flatLook()
-			local fwd = if input.Magnitude > 0.1 then input.Unit:Dot(look) else 0
-			local v = r.AssemblyLinearVelocity
-			if not onGround and mode ~= "mantle" then
-				fallSpeed = math.min(fallSpeed, v.Y)
-			end
-
-			-- the gun asked to stop running (firing), or you're aiming
-			if Movement._stopSprint or Movement.aiming then
-				Movement._stopSprint = false
-				wantSprint = false
-				if mode == "sprint" or mode == "tac" then
-					setMode("walk")
-				end
-			end
-			local swimming = state == Enum.HumanoidStateType.Swimming or state == Enum.HumanoidStateType.Climbing
-			if swimming and mode ~= "walk" and mode ~= "mantle" then
-				slide = nil
+			if mode == "sprint" or mode == "tac" then
 				setMode("walk")
 			end
+		end
 
-			-- sprinting: only forwards; stopping cancels it
-			stillTime = if input.Magnitude < 0.1 then stillTime + dt else 0
-			if stillTime > 0.2 then
-				wantSprint = false
+		local swimming = state == Enum.HumanoidStateType.Swimming or state == Enum.HumanoidStateType.Climbing
+		if swimming and mode ~= "walk" and mode ~= "mantle" then
+			slide = nil
+			setMode("walk")
+		end
+
+		-- sprint only works going forward
+		if input.Magnitude < 0.1 then
+			stillTime += dt
+		else
+			stillTime = 0
+		end
+		if stillTime > 0.2 then
+			wantSprint = false
+		end
+		if mode == "sprint" or mode == "tac" then
+			if fwd < 0.45 or not wantSprint then
+				setMode("walk")
 			end
-			if mode == "sprint" or mode == "tac" then
-				if fwd < 0.45 or not wantSprint then
-					setMode("walk")
-				end
-			elseif mode == "walk" and wantSprint and fwd >= 0.6 and not swimming then
+		elseif mode == "walk" and wantSprint and fwd >= 0.6 and not swimming then
+			setMode("sprint")
+		end
+
+		if mode == "tac" then
+			tacLeft -= dt
+			if tacLeft <= 0 then
+				tacLeft = 0
 				setMode("sprint")
 			end
-			if mode == "tac" then
-				tacLeft -= dt
-				if tacLeft <= 0 then
-					tacLeft = 0
-					setMode("sprint")
-				end
+		else
+			tacLeft = math.min(TAC_TIME, tacLeft + dt * TAC_TIME / TAC_REFILL)
+		end
+
+		if mode == "slide" then
+			updateSlide(dt, grounded, input)
+		elseif mode == "mantle" then
+			updateMantle(dt)
+		end
+
+		-- walk speed
+		if mode ~= "slide" and mode ~= "mantle" then
+			local target = WALK
+			if mode == "sprint" then
+				target = SPRINT
+			elseif mode == "tac" then
+				target = TAC
+			elseif mode == "crouch" then
+				target = CROUCH
+			end
+			if not grounded and airSpeed > target then
+				hum.WalkSpeed = airSpeed
+				airSpeed = math.max(0, airSpeed - 4 * dt)
 			else
-				tacLeft = math.min(TAC_TIME, tacLeft + dt * TAC_TIME / TAC_RECHARGE)
+				if grounded then
+					airSpeed = 0
+				end
+				local rate = hum.WalkSpeed < target and ACCEL or DECEL
+				hum.WalkSpeed = approach(hum.WalkSpeed, target, rate * dt)
 			end
+		end
 
-			if mode == "slide" then
-				updateSlide(dt, onGround, input)
-			elseif mode == "mantle" then
-				updateMantle(dt)
+		-- crouch / slide height
+		local drop = 0
+		if mode == "slide" then
+			drop = slideDrop
+		elseif mode == "crouch" then
+			drop = crouchDrop
+		end
+		local want = baseHip - drop
+		hip = ease(hip, want, want < hip and 16 or 11, dt)
+		if math.abs(want - hip) < 0.003 then
+			hip = want
+		end
+		hum.HipHeight = hip
+
+		-- sounds and dust
+		local speed = flat(vel).Magnitude
+		if slideSound then
+			local base = slideSound:GetAttribute("BaseVolume") or 0.5
+			slideSound.Volume = mode == "slide" and base * math.clamp(speed / 30, 0.3, 1.2) or 0
+			slideSound.PlaybackSpeed = 0.5 + speed / 120
+		end
+		if windSound then
+			local rush = math.max(math.clamp((speed - 24) / 22, 0, 1), math.clamp((-vel.Y - 50) / 80, 0, 1))
+			local base = windSound:GetAttribute("BaseVolume") or 0.5
+			windSound.Volume = ease(windSound.Volume, base * rush, 6, dt)
+			if windSound.Volume > 0.01 and not windSound.IsPlaying then
+				windSound:Play()
+			elseif windSound.Volume <= 0.01 and windSound.IsPlaying then
+				windSound:Stop()
 			end
+		end
+		if dust and dustAtt then
+			dustAtt.Position = Vector3.new(0, -(hip + root.Size.Y / 2) + 0.3, 0)
+			dust.Enabled = mode == "slide" and grounded
+		end
+	end
 
-			-- speed for the mode (eased); speed from a slide-jump carries through the air
-			if mode ~= "slide" and mode ~= "mantle" then
-				local target = if mode == "sprint" then SPRINT_SPEED
-					elseif mode == "tac" then TAC_SPEED
-					elseif mode == "crouch" then CROUCH_SPEED
-					else WALK_SPEED
-				if not onGround and airMomentum > target then
-					h.WalkSpeed = airMomentum
-					airMomentum = math.max(0, airMomentum - 4 * dt)
-				else
-					if onGround then
-						airMomentum = 0
-					end
-					local rate = if h.WalkSpeed < target then SPEED_UP else SLOW_DOWN
-					h.WalkSpeed = approach(h.WalkSpeed, target, rate * dt)
+	-- alphas used by the gun and camera
+	local sprinting = mode == "sprint" or mode == "tac"
+	Movement.sprintAlpha = ease(Movement.sprintAlpha, sprinting and 1 or 0, 10, dt)
+	Movement.tacAlpha = ease(Movement.tacAlpha, mode == "tac" and 1 or 0, 8, dt)
+	Movement.slideAlpha = ease(Movement.slideAlpha, mode == "slide" and 1 or 0, 12, dt)
+	Movement.crouchAlpha = ease(Movement.crouchAlpha, mode == "crouch" and 1 or 0, 10, dt)
+	Movement.mantleAlpha = ease(Movement.mantleAlpha, mode == "mantle" and 1 or 0, 16, dt)
+	if hum and hum.Parent then
+		sendState()
+	end
+end)
+
+-- camera
+local applied = CFrame.identity
+RunService:BindToRenderStep("MovementCameraUndo", Enum.RenderPriority.First.Value, function()
+	if applied ~= CFrame.identity then
+		cam.CFrame *= applied:Inverse()
+		applied = CFrame.identity
+	end
+end)
+
+local function updateLines(power, dt)
+	linePower = ease(linePower, power, 8, dt)
+	local show = linePower > 0.02
+	local size = cam.ViewportSize
+	local center = size / 2
+	local reach = size.Magnitude / 2
+	for _, l in lines do
+		local f = l.frame
+		f.Visible = show
+		if show then
+			local a = l.angle + rng:NextNumber(-0.03, 0.03)
+			local dist = reach * rng:NextNumber(0.55, 0.85)
+			local len = reach * rng:NextNumber(0.12, 0.3) * (0.6 + linePower)
+			f.Position = UDim2.fromOffset(center.X + math.cos(a) * dist, center.Y + math.sin(a) * dist)
+			f.Size = UDim2.fromOffset(rng:NextNumber(1.5, 3), len)
+			f.Rotation = math.deg(a) + 90
+			f.BackgroundTransparency = 1 - linePower * rng:NextNumber(0.15, 0.55)
+		end
+	end
+end
+
+RunService:BindToRenderStep("MovementCamera", Enum.RenderPriority.Camera.Value + 2, function(dt)
+	if not hum or not root or not root.Parent or hum.SeatPart or hum.Health <= 0
+		or cam.CameraType == Enum.CameraType.Scriptable then
+		updateLines(0, dt)
+		meter.BackgroundTransparency, fill.BackgroundTransparency = 1, 1
+		return
+	end
+
+	local vel = root.AssemblyLinearVelocity
+	local speed = flat(vel).Magnitude
+	local grounded = onGround()
+	aimAmt = ease(aimAmt, Movement.aiming and 1 or 0, 12, dt)
+
+	-- head bob
+	local bobTarget = 0
+	if grounded and mode ~= "slide" and mode ~= "mantle" then
+		bobTarget = math.clamp(speed / WALK, 0, 2.2)
+	end
+	bob = ease(bob, bobTarget, 8, dt)
+	stride += speed * dt * 0.6
+	local amp = (0.025 + 0.035 * Movement.sprintAlpha + 0.02 * Movement.tacAlpha) * (1 - 0.85 * aimAmt) * bob
+	local bobY = -math.abs(math.sin(stride)) * amp * 1.4
+
+	-- tilt in slides and mantles
+	local side = slide and slide.roll or 1
+	local rollTarget = side * math.rad(6) * Movement.slideAlpha + math.rad(3.5) * Movement.mantleAlpha
+	roll = ease(roll, rollTarget, 9, dt)
+
+	dip, dipVel = spring(dip, dipVel, dt, 150, 0.55)
+	pitch, pitchVel = spring(pitch, pitchVel, dt, 130, 0.6)
+	local climb = mantle and math.sin(math.pi * math.min(mantle.t, 1)) or 0
+	local offset = CFrame.new(0, bobY + dip * 0.12, 0) * CFrame.Angles(pitch - math.rad(7) * climb, 0, roll)
+	cam.CFrame *= offset
+	applied = offset
+
+	-- fov
+	local fall = math.clamp((-vel.Y - 60) / 90, 0, 1)
+	local fovTarget = 7 * Movement.sprintAlpha + 6 * Movement.tacAlpha + 11 * Movement.slideAlpha
+		+ 3 * Movement.mantleAlpha + 6 * fall
+	if not grounded then
+		fovTarget += math.clamp((speed - WALK) / 20, 0, 1) * 4
+	end
+	fov = ease(fov, fovTarget, 6, dt)
+	fovPunch = ease(fovPunch, 0, 5, dt)
+	Movement.fovOffset = fov + fovPunch
+	if not Movement.gunActive then
+		cam.FieldOfView = BASE_FOV + Movement.fovOffset
+	end
+
+	-- speed lines
+	local slidePower = slide and math.clamp((slide.speed - 16) / 22, 0, 1) or 0
+	updateLines(math.max(Movement.tacAlpha * 0.5, Movement.slideAlpha * slidePower, fall * 0.8, math.clamp((speed - 32) / 14, 0, 1) * 0.7), dt)
+
+	-- tac meter
+	local full = tacLeft >= TAC_TIME - 0.01
+	meter.BackgroundTransparency = ease(meter.BackgroundTransparency, full and 1 or meterTrans, 10, dt)
+	fill.BackgroundTransparency = ease(fill.BackgroundTransparency, full and 1 or fillTrans, 10, dt)
+	fill.Size = UDim2.fromScale(tacLeft / TAC_TIME, 1)
+	if mode == "tac" then
+		fill.BackgroundColor3 = tacColor
+	elseif tacLeft < 1 then
+		fill.BackgroundColor3 = lowColor
+	else
+		fill.BackgroundColor3 = fillColor
+	end
+end)
+
+-- other players
+local poses = {
+	sprint = {Root = {-0.18, 0, 0}, Neck = {0.1, 0, 0}},
+	tac = {Root = {-0.12, 0, 0}, Neck = {0.08, 0, 0}},
+	crouch = {
+		Root = {-0.22, 0, 0}, Waist = {0.12, 0, 0}, Neck = {0.1, 0, 0},
+		LeftHip = {1.05, 0, 0}, RightHip = {1.05, 0, 0}, LeftKnee = {-1.75, 0, 0}, RightKnee = {-1.75, 0, 0},
+		LeftAnkle = {0.65, 0, 0}, RightAnkle = {0.65, 0, 0},
+	},
+	slide = {
+		Root = {0.8, 0, 0}, Waist = {-0.35, 0, 0}, Neck = {-0.4, 0, 0},
+		RightHip = {0.75, 0, 0}, RightKnee = {-0.15, 0, 0}, LeftHip = {0.35, 0, -0.15}, LeftKnee = {-1.5, 0, 0},
+		RightShoulder = {0.3, 0, 0.9},
+	},
+	mantle = {
+		Root = {-0.45, 0, 0}, LeftHip = {1.3, 0, 0}, RightHip = {0.6, 0, 0}, LeftKnee = {-1.4, 0, 0}, RightKnee = {-0.6, 0, 0},
+		LeftShoulder = {2.3, 0, 0}, RightShoulder = {2.3, 0, 0},
+	},
+}
+
+local joints = {
+	Root = "LowerTorso", Waist = "UpperTorso", Neck = "Head",
+	LeftHip = "LeftUpperLeg", RightHip = "RightUpperLeg", LeftKnee = "LeftLowerLeg", RightKnee = "RightLowerLeg",
+	LeftAnkle = "LeftFoot", RightAnkle = "RightFoot", LeftShoulder = "LeftUpperArm", RightShoulder = "RightUpperArm",
+}
+
+local others = {}
+
+local function setupOther(c)
+	local motors = {}
+	for joint, partName in joints do
+		local part = c:FindFirstChild(partName)
+		local m = part and part:FindFirstChild(joint)
+		if m and m:IsA("Motor6D") then
+			motors[joint] = m
+		end
+	end
+	if not motors.Root then return end
+
+	local hrp = c:FindFirstChild("HumanoidRootPart")
+	local otherDust
+	if hrp then
+		local att = Instance.new("Attachment")
+		att.Name = "MoveDustAtt"
+		att.Position = Vector3.new(0, -1.2, 0)
+		att.Parent = hrp
+		otherDust = makeDust(att)
+	end
+	local alpha = {}
+	for name in poses do
+		alpha[name] = 0
+	end
+	return {motors = motors, alpha = alpha, state = nil, dust = otherDust, root = hrp}
+end
+
+local function getOthers()
+	local list = {}
+	for _, p in Players:GetPlayers() do
+		if p ~= player and p.Character then
+			table.insert(list, p.Character)
+		end
+	end
+	for _, b in CollectionService:GetTagged("Bot") do
+		if b:IsA("Model") and b:IsDescendantOf(workspace) then
+			table.insert(list, b)
+		end
+	end
+	return list
+end
+
+RunService.PreSimulation:Connect(function(dt)
+	local camPos = cam.CFrame.Position
+	local seen = {}
+
+	for _, c in getOthers() do
+		seen[c] = true
+		local e = others[c]
+		if not e then
+			e = setupOther(c)
+			if not e then continue end
+			others[c] = e
+		end
+
+		local st = c:GetAttribute("MoveState")
+		if st ~= e.state then
+			if st == "slide" then
+				playSound("SlideStart", e.root)
+			elseif st == "mantle" then
+				playSound("Mantle", e.root, 0.7)
+			end
+			e.state = st
+		end
+		if e.dust then
+			e.dust.Enabled = st == "slide"
+		end
+		if not e.root or (e.root.Position - camPos).Magnitude > 300 then
+			continue
+		end
+
+		local any = false
+		for name, a in e.alpha do
+			local on = st == name or (name == "sprint" and st == "tac")
+			local na = ease(a, on and 1 or 0, name == "mantle" and 16 or 10, dt)
+			if na < 0.002 then
+				na = 0
+			end
+			e.alpha[name] = na
+			any = any or na > 0
+		end
+		if not any then continue end
+
+		for joint, m in e.motors do
+			local x, y, z = 0, 0, 0
+			for name, pose in poses do
+				local a = e.alpha[name]
+				local ang = pose[joint]
+				if a > 0 and ang then
+					x += ang[1] * a
+					y += ang[2] * a
+					z += ang[3] * a
 				end
 			end
-
-			-- height: crouch / slide lower you (smoothly)
-			local drop = if mode == "slide" then slideDrop elseif mode == "crouch" then crouchDrop else 0
-			local want = baseHip - drop
-			hipNow = ease(hipNow, want, if want < hipNow then 16 else 11, dt)
-			if math.abs(want - hipNow) < 0.003 then
-				hipNow = want
-			end
-			h.HipHeight = hipNow
-
-			-- sounds + dust
-			local speed = flat(v).Magnitude
-			if slideLoop then
-				local base = slideLoop:GetAttribute("BaseVolume") or 0.5
-				slideLoop.Volume = if mode == "slide" then base * math.clamp(speed / 30, 0.3, 1.2) else 0
-				slideLoop.PlaybackSpeed = 0.5 + speed / 120
-			end
-			if windLoop then
-				local rush = math.max(math.clamp((speed - 24) / 22, 0, 1), math.clamp((-v.Y - 50) / 80, 0, 1))
-				local base = windLoop:GetAttribute("BaseVolume") or 0.5
-				windLoop.Volume = ease(windLoop.Volume, base * rush, 6, dt)
-				if windLoop.Volume > 0.01 and not windLoop.IsPlaying then
-					windLoop:Play()
-				elseif windLoop.Volume <= 0.01 and windLoop.IsPlaying then
-					windLoop:Stop()
-				end
-			end
-			if myDust and dustAtt then
-				dustAtt.Position = Vector3.new(0, -(hipNow + r.Size.Y / 2) + 0.3, 0)
-				myDust.Enabled = mode == "slide" and onGround
-			end
-		end
-
-		-- smoothed states for the gun and the camera
-		local sprinting = mode == "sprint" or mode == "tac"
-		Movement.sprintAlpha = ease(Movement.sprintAlpha, if sprinting then 1 else 0, 10, dt)
-		Movement.tacAlpha = ease(Movement.tacAlpha, if mode == "tac" then 1 else 0, 8, dt)
-		Movement.slideAlpha = ease(Movement.slideAlpha, if mode == "slide" then 1 else 0, 12, dt)
-		Movement.crouchAlpha = ease(Movement.crouchAlpha, if mode == "crouch" then 1 else 0, 10, dt)
-		Movement.mantleAlpha = ease(Movement.mantleAlpha, if mode == "mantle" then 1 else 0, 16, dt)
-		if hum and hum.Parent then
-			sendState()
-		end
-	end)
-
-	------------------------------------------------------------------------- camera feel
-	-- applied on top of the normal camera each frame and taken off again before the
-	-- camera updates next frame, so it never drifts your aim
-	local applied = CFrame.identity
-	RunService:BindToRenderStep("MovementCameraUndo", Enum.RenderPriority.First.Value, function()
-		if applied ~= CFrame.identity then
-			local cam = Workspace.CurrentCamera
-			cam.CFrame *= applied:Inverse()
-			applied = CFrame.identity
-		end
-	end)
-
-	local function updateLines(power: number, dt: number)
-		linePower = ease(linePower, power, 8, dt)
-		local show = linePower > 0.02
-		local vs = Workspace.CurrentCamera.ViewportSize
-		local centre = vs / 2
-		local reach = vs.Magnitude / 2
-		for _, l in speedLines do
-			local f = l.frame
-			f.Visible = show
-			if show then
-				local a = l.angle + lineRng:NextNumber(-0.03, 0.03)
-				local r = reach * lineRng:NextNumber(0.55, 0.85)
-				local len = reach * lineRng:NextNumber(0.12, 0.3) * (0.6 + linePower)
-				f.Position = UDim2.fromOffset(centre.X + math.cos(a) * r, centre.Y + math.sin(a) * r)
-				f.Size = UDim2.fromOffset(lineRng:NextNumber(1.5, 3), len)
-				f.Rotation = math.deg(a) + 90
-				f.BackgroundTransparency = 1 - linePower * lineRng:NextNumber(0.15, 0.55)
+			if x ~= 0 or y ~= 0 or z ~= 0 then
+				m.Transform *= CFrame.Angles(x, y, z)
 			end
 		end
 	end
 
-	-- (+2: after the gun's aim-sensitivity step, which must see the bare camera)
-	RunService:BindToRenderStep("MovementCamera", Enum.RenderPriority.Camera.Value + 2, function(dt)
-		local cam = Workspace.CurrentCamera
-		if not hum or not root or not root.Parent or hum.SeatPart or hum.Health <= 0
-			or cam.CameraType == Enum.CameraType.Scriptable then
-			updateLines(0, dt)
-			meter.BackgroundTransparency, meterFill.BackgroundTransparency = 1, 1
-			return
+	for c in others do
+		if not seen[c] then
+			others[c] = nil
 		end
-		local v = root.AssemblyLinearVelocity
-		local speed = flat(v).Magnitude
-		local onGround = grounded()
-		aimSoft = ease(aimSoft, if Movement.aiming then 1 else 0, 12, dt)
-
-		-- head bob: a gentle up-and-down with your footfalls (position only - walking
-		-- and sprinting never rotate the view)
-		local bobTarget = if onGround and mode ~= "slide" and mode ~= "mantle" then math.clamp(speed / WALK_SPEED, 0, 2.2) else 0
-		bobAmt = ease(bobAmt, bobTarget, 8, dt)
-		stride += speed * dt * 0.6
-		local amp = (0.025 + 0.035 * Movement.sprintAlpha + 0.02 * Movement.tacAlpha) * (1 - 0.85 * aimSoft) * bobAmt
-		local bobY = -math.abs(math.sin(stride)) * amp * 1.4
-		local bobX = 0
-		local bobRoll = 0
-
-		-- tilt only for slides and climbs
-		local slideRoll = if slide then slide.roll else 1
-		local rollTarget = slideRoll * math.rad(6) * Movement.slideAlpha + math.rad(3.5) * Movement.mantleAlpha
-		roll = ease(roll, rollTarget, 9, dt)
-
-		-- springs: landings, jumps, slides, climbs
-		dip, dipVel = spring(dip, dipVel, dt, 150, 0.55)
-		pitchKick, pitchVel = spring(pitchKick, pitchVel, dt, 130, 0.6)
-		local climb = if mantle then math.sin(math.pi * math.min(mantle.t, 1)) else 0
-		local off = CFrame.new(bobX, bobY + dip * 0.12, 0) * CFrame.Angles(pitchKick - math.rad(7) * climb, 0, roll + bobRoll)
-		cam.CFrame *= off
-		applied = off
-
-		-- field of view: opens up with speed
-		local fall = math.clamp((-v.Y - 60) / 90, 0, 1)
-		local fovTarget = FOV_SPRINT * Movement.sprintAlpha + (FOV_TAC - FOV_SPRINT) * Movement.tacAlpha
-			+ FOV_SLIDE * Movement.slideAlpha + 3 * Movement.mantleAlpha + 6 * fall
-			+ (if not onGround then math.clamp((speed - WALK_SPEED) / 20, 0, 1) * 4 else 0)
-		fovNow = ease(fovNow, fovTarget, 6, dt)
-		fovPunch = ease(fovPunch, 0, 5, dt)
-		Movement.fovOffset = fovNow + fovPunch
-		if not Movement.gunActive then
-			cam.FieldOfView = BASE_FOV + Movement.fovOffset
-		end
-
-		-- speed lines in a tactical sprint, a fast slide or a long fall
-		local slidePower = if slide then math.clamp((slide.speed - 16) / 22, 0, 1) else 0
-		updateLines(math.max(Movement.tacAlpha * 0.5, Movement.slideAlpha * slidePower, fall * 0.8, math.clamp((speed - 32) / 14, 0, 1) * 0.7), dt)
-
-		-- tactical sprint meter
-		local full = tacLeft >= TAC_TIME - 0.01
-		local mt = if full then 1 else METER_BG_T
-		meter.BackgroundTransparency = ease(meter.BackgroundTransparency, mt, 10, dt)
-		meterFill.BackgroundTransparency = ease(meterFill.BackgroundTransparency, if full then 1 else FILL_T, 10, dt)
-		meterFill.Size = UDim2.fromScale(tacLeft / TAC_TIME, 1)
-		meterFill.BackgroundColor3 = if mode == "tac" then TAC_COLOR elseif tacLeft < 1 then LOW_COLOR else FILL_COLOR
-	end)
-
-	------------------------------------------------------------------------- everyone else
-	-- Pose the other players from their "MoveState" (procedural, on top of their
-	-- animations): lean into a sprint, crouch, slide on their back, reach up a ledge.
-	-- R15 joints; angles in radians about each joint's X / Y / Z.
-	local POSES = {
-		sprint = {Root = {-0.18, 0, 0}, Neck = {0.1, 0, 0}},
-		tac = {Root = {-0.12, 0, 0}, Neck = {0.08, 0, 0}}, -- on top of sprint
-		crouch = {
-			Root = {-0.22, 0, 0}, Waist = {0.12, 0, 0}, Neck = {0.1, 0, 0},
-			LeftHip = {1.05, 0, 0}, RightHip = {1.05, 0, 0}, LeftKnee = {-1.75, 0, 0}, RightKnee = {-1.75, 0, 0},
-			LeftAnkle = {0.65, 0, 0}, RightAnkle = {0.65, 0, 0},
-		},
-		slide = {
-			Root = {0.8, 0, 0}, Waist = {-0.35, 0, 0}, Neck = {-0.4, 0, 0},
-			RightHip = {0.75, 0, 0}, RightKnee = {-0.15, 0, 0}, LeftHip = {0.35, 0, -0.15}, LeftKnee = {-1.5, 0, 0},
-			RightShoulder = {0.3, 0, 0.9},
-		},
-		mantle = {
-			Root = {-0.45, 0, 0}, LeftHip = {1.3, 0, 0}, RightHip = {0.6, 0, 0}, LeftKnee = {-1.4, 0, 0}, RightKnee = {-0.6, 0, 0},
-			LeftShoulder = {2.3, 0, 0}, RightShoulder = {2.3, 0, 0},
-		},
-	}
-	local JOINTS = {
-		Root = "LowerTorso", Waist = "UpperTorso", Neck = "Head",
-		LeftHip = "LeftUpperLeg", RightHip = "RightUpperLeg", LeftKnee = "LeftLowerLeg", RightKnee = "RightLowerLeg",
-		LeftAnkle = "LeftFoot", RightAnkle = "RightFoot", LeftShoulder = "LeftUpperArm", RightShoulder = "RightUpperArm",
-	}
-	local others = {} -- [character] = {motors, alpha, state, dust}
-
-	local function setupOther(c: Model)
-		local motors = {}
-		for joint, partName in JOINTS do
-			local part = c:FindFirstChild(partName)
-			local m = part and part:FindFirstChild(joint)
-			if m and m:IsA("Motor6D") then
-				motors[joint] = m
-			end
-		end
-		if not motors.Root then
-			return nil -- not loaded yet (or not R15)
-		end
-		local hrp = c:FindFirstChild("HumanoidRootPart")
-		local dust
-		if hrp then
-			local att = Instance.new("Attachment")
-			att.Name = "MoveDustAtt"
-			att.Position = Vector3.new(0, -1.2, 0)
-			att.Parent = hrp
-			dust = dustEmitter(att)
-		end
-		local alpha = {}
-		for name in POSES do
-			alpha[name] = 0
-		end
-		return {motors = motors, alpha = alpha, state = nil, dust = dust, root = hrp}
 	end
-
-	-- other players' characters, plus the bots (tagged "Bot" by ServerScriptService.Bots)
-	local CollectionService = game:GetService("CollectionService")
-	local function othersToPose(): {Model}
-		local list = {}
-		for _, p in Players:GetPlayers() do
-			if p ~= player and p.Character then
-				table.insert(list, p.Character)
-			end
-		end
-		for _, b in CollectionService:GetTagged("Bot") do
-			if b:IsA("Model") and b:IsDescendantOf(Workspace) then
-				table.insert(list, b)
-			end
-		end
-		return list
-	end
-
-	RunService.PreSimulation:Connect(function(dt)
-		local camPos = Workspace.CurrentCamera.CFrame.Position
-		local seen = {}
-		for _, c in othersToPose() do
-			seen[c] = true
-			local e = others[c]
-			if not e then
-				e = setupOther(c)
-				if not e then
-					continue
-				end
-				others[c] = e
-			end
-			local st = c:GetAttribute("MoveState")
-			if st ~= e.state then
-				if st == "slide" then
-					oneShot("SlideStart", e.root)
-				elseif st == "mantle" then
-					oneShot("Mantle", e.root, 0.7)
-				end
-				e.state = st
-			end
-			if e.dust then
-				e.dust.Enabled = st == "slide"
-			end
-			if not e.root or (e.root.Position - camPos).Magnitude > 300 then
-				continue
-			end
-			local any = false
-			for name, a in e.alpha do
-				local on = st == name or (name == "sprint" and st == "tac")
-				local na = ease(a, if on then 1 else 0, if name == "mantle" then 16 else 10, dt)
-				if na < 0.002 then
-					na = 0
-				end
-				e.alpha[name] = na
-				any = any or na > 0
-			end
-			if not any then
-				continue
-			end
-			for joint, m in e.motors do
-				local x, y, z = 0, 0, 0
-				for name, pose in POSES do
-					local a = e.alpha[name]
-					local ang = pose[joint]
-					if a > 0 and ang then
-						x += ang[1] * a
-						y += ang[2] * a
-						z += ang[3] * a
-					end
-				end
-				if x ~= 0 or y ~= 0 or z ~= 0 then
-					m.Transform *= CFrame.Angles(x, y, z)
-				end
-			end
-		end
-		for c in others do
-			if not seen[c] then
-				others[c] = nil
-			end
-		end
-	end)
+end)
