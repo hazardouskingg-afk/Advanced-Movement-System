@@ -1,0 +1,36 @@
+-- MovementServer: passes on what each player's feet are doing (sprint, tactical
+-- sprint, crouch, slide, mantle) as the "MoveState" attribute of their character,
+-- so every other player's machine can pose them (StarterPlayerScripts.MovementClient).
+-- The movement itself runs on each player's own machine.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local remote = ReplicatedStorage:WaitForChild("MovementState")
+
+local VALID = {[""] = true, sprint = true, tac = true, crouch = true, slide = true, mantle = true}
+local budget = {} -- [player] = {window start, messages in it}
+
+remote.OnServerEvent:Connect(function(player: Player, state: any)
+	if type(state) ~= "string" or not VALID[state] then
+		return
+	end
+	local now = os.clock()
+	local b = budget[player]
+	if not b or now - b[1] > 1 then
+		b = {now, 0}
+		budget[player] = b
+	end
+	b[2] += 1
+	if b[2] > 30 then
+		return -- far more changes than anyone can make
+	end
+	local character = player.Character
+	if character then
+		character:SetAttribute("MoveState", if state == "" then nil else state)
+	end
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+	budget[player] = nil
+end)
